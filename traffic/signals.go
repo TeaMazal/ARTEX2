@@ -287,6 +287,9 @@ WHERE ` + whereSQL + ` ORDER BY e.ts DESC, e.rowid DESC LIMIT ?`
 
 		access.observe(sigHost, method, tmpl, id, rawURL, status, mime, reqCT, reqHeaders, respHeaders, reqBody, respText)
 		detectSourceMaps(id, method, tmpl, rawURL, status, mime, respText, emit)
+		detectSensitiveURLParams(id, method, tmpl, rawURL, status, emit)
+		detectCleartextCredentials(id, method, tmpl, rawURL, reqCT, status, reqHeaders, respHeaders, reqBody, emit)
+		detectExposedAssets(id, method, tmpl, status, respText, emit)
 		if respText != "" {
 			detectSecretLeaks(id, method, tmpl, respText, emit)
 			detectErrorDisclosure(id, method, tmpl, status, respText, emit)
@@ -1116,9 +1119,17 @@ type secretPattern struct {
 
 var passiveSecretPatterns = []secretPattern{
 	{"aws_access_key", "high", []string{"AKIA"}, regexp.MustCompile(`\bAKIA[0-9A-Z]{16}\b`)},
+	{"aws_secret_access_key", "high", []string{"aws_secret_access_key", "AWS_SECRET_ACCESS_KEY", "awsSecretAccessKey", "aws_secret_key", "AWS_SECRET_KEY"}, regexp.MustCompile(`(?i)aws_?secret_?(?:access_?)?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})`)},
 	{"github_token", "high", []string{"ghp_", "gho_", "ghu_", "ghs_", "github_pat_"}, regexp.MustCompile(`\b(?:ghp|gho|ghu|ghs)_[A-Za-z0-9]{36}\b|\bgithub_pat_[A-Za-z0-9_]{22,}\b`)},
+	{"gitlab_token", "high", []string{"glpat-"}, regexp.MustCompile(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	{"npm_token", "high", []string{"npm_"}, regexp.MustCompile(`\bnpm_[A-Za-z0-9]{36}\b`)},
+	{"google_oauth_token", "medium", []string{"ya29."}, regexp.MustCompile(`\bya29\.[A-Za-z0-9._-]{20,}\b`)},
+	{"sendgrid_api_key", "high", []string{"SG."}, regexp.MustCompile(`\bSG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}\b`)},
 	{"stripe_live_key", "high", []string{"sk_live_"}, regexp.MustCompile(`\bsk_live_[0-9A-Za-z]{16,}\b`)},
 	{"slack_token", "high", []string{"xoxb-", "xoxa-", "xoxp-", "xoxr-", "xoxs-"}, regexp.MustCompile(`\bxox[baprs]-[0-9A-Za-z-]{10,}\b`)},
+	{"slack_webhook_url", "medium", []string{"hooks.slack.com/services/"}, regexp.MustCompile(`https?://hooks\.slack\.com/services/[A-Za-z0-9/_-]+`)},
+	{"discord_webhook_url", "medium", []string{"/api/webhooks/"}, regexp.MustCompile(`https?://(?:discord|discordapp)\.com/api/webhooks/\d+/[A-Za-z0-9_-]+`)},
+	{"connection_string_password", "high", []string{"://"}, regexp.MustCompile(`(?i)\b(?:postgres(?:ql)?|mysql|mariadb|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?|mssql|sqlserver)://[^:\s/@]+:[^\s@/]+@`)},
 	{"google_api_key", "info", []string{"AIza"}, regexp.MustCompile(`\bAIza[0-9A-Za-z_\-]{35}\b`)},
 	{"private_key_pem", "high", []string{"PRIVATE KEY-----"}, regexp.MustCompile(`-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----`)},
 }
@@ -1374,7 +1385,9 @@ func (t *Traffic) signalsTool() actool.CoreTool {
 		Description: "Run deterministic passive vulnerability detectors over already-recorded HTTP traffic for a host. " +
 			"Surfaces deduplicated high-signal leads (reflected parameters and context, SQL/template/stack-trace error disclosures, " +
 			"served JS source maps, CORS with credentials misconfigurations, accepted/issued weak JWTs, missing session cookie flags, " +
-			"redacted secret leaks, and access gaps: routes refused to one identity that other recorded identities never requested, " +
+			"redacted secret leaks, exposed .env/.git/config, phpinfo, directory listings, Spring Boot actuator endpoints, " +
+			"OpenAPI/Swagger specs, GraphQL introspection, sensitive URL query/userinfo credentials, plaintext HTTP credentials, " +
+			"and access gaps: routes refused to one identity that other recorded identities never requested, " +
 			"object routes answered to a single identity) with sample exchange IDs for direct inspection via traffic_get. " +
 			"Read-only: sends no network requests and never exposes cookie, JWT, or secret values.",
 		Schema: map[string]any{
