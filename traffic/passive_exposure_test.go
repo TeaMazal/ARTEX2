@@ -16,6 +16,72 @@ func slicesContainKind(m map[string]bool, prefix string) bool {
 	return false
 }
 
+func TestTrafficSignalsConfigFilesHeadersAndActuatorVariants(t *testing.T) {
+	tr, _ := openTraffic(t)
+	jsonCT := map[string]string{"Content-Type": "application/json"}
+	host := "https://cfg.example.test"
+	const headerSecret = "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
+	for _, e := range []ExternalExchange{
+		{Method: "GET", URL: host + "/appsettings.json", Status: 200, ResponseHeaders: jsonCT,
+			ResponseBody: `{"ConnectionStrings":{"Default":"Server=db;User=sa;Password=RealDbPass99;"},"Logging":{"Level":"Info"}}`},
+		{Method: "GET", URL: host + "/application.properties", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
+			ResponseBody: "server.port=8080\nspring.datasource.password=RealSpringPass99\n"},
+		{Method: "GET", URL: host + "/web.config", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "application/xml"},
+			ResponseBody: `<configuration><connectionStrings><add name="db" connectionString="Data Source=x;Password=RealWebPass99;" /></connectionStrings></configuration>`},
+		{Method: "GET", URL: host + "/docker-compose.yml", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
+			ResponseBody: "services:\n  db:\n    environment:\n      POSTGRES_PASSWORD=RealComposePass99\n"},
+		{Method: "GET", URL: host + "/wp-config.php", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
+			ResponseBody: "<?php define('DB_PASSWORD', 'RealWpPass99'); ?>"},
+		{Method: "GET", URL: host + "/backup/db.sql", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
+			ResponseBody: "CREATE TABLE users (id int);\nINSERT INTO users VALUES (1);\n"},
+		{Method: "GET", URL: host + "/debug/pprof/", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/html"},
+			ResponseBody: "<html>Types of profiles available:</html>"},
+		{Method: "GET", URL: host + "/actuator/httpexchanges", Status: 200, ResponseHeaders: jsonCT,
+			ResponseBody: `{"exchanges":[{"request":{"method":"GET"}}]}`},
+		{Method: "GET", URL: host + "/actuator/threaddump", Status: 200, ResponseHeaders: jsonCT,
+			ResponseBody: `{"threads":[{"threadName":"main"}]}`},
+		// Secret in a response header must be reported redacted.
+		{Method: "GET", URL: host + "/api/leaky-header", Status: 200,
+			ResponseHeaders: map[string]string{"Content-Type": "application/json", "X-Debug-Token": "token " + headerSecret},
+			ResponseBody:    `{}`},
+	} {
+		if err := tr.RecordExternal(e); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := tr.Signals(context.Background(), "cfg.example.test", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantCtx := map[string]bool{
+		"appsettings": true, "application_config": true, "web_config": true,
+		"docker_compose": true, "wp_config_source": true, "sql_dump": true,
+		"go_pprof": true, "spring_actuator_httpexchanges": true, "spring_actuator_threaddump": true,
+	}
+	gotCtx := map[string]bool{}
+	headerLeak := false
+	for _, s := range rep.Signals {
+		if s.Kind == "exposed_file" {
+			gotCtx[s.Context] = true
+		}
+		if s.Kind == "secret_leak" && s.Context == "response_header" && s.Param == "github_token" && s.Template == "/api/leaky-header" {
+			headerLeak = true
+		}
+	}
+	for ctx := range wantCtx {
+		if !gotCtx[ctx] {
+			t.Fatalf("missing exposed_file context %s; got %v", ctx, gotCtx)
+		}
+	}
+	if !headerLeak {
+		t.Fatalf("missing redacted response_header github_token leak; got %+v", rep.Signals)
+	}
+	raw, _ := json.Marshal(rep)
+	if strings.Contains(string(raw), headerSecret) {
+		t.Fatalf("header secret leaked in signal output")
+	}
+}
+
 func TestTrafficSignalsPassiveExposureNegatives(t *testing.T) {
 	tr, _ := openTraffic(t)
 	jsonCT := map[string]string{"Content-Type": "application/json"}
@@ -28,6 +94,14 @@ func TestTrafficSignalsPassiveExposureNegatives(t *testing.T) {
 		// A 404 .git/config response is not reported.
 		{Method: "GET", URL: "https://plain.example.test/.git/config", Status: 404, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
 			ResponseBody: "[core]\n\trepositoryformatversion = 0\n"},
+		// Placeholder passwords in config files must not be reported.
+		{Method: "GET", URL: "https://plain.example.test/appsettings.json", Status: 200, ResponseHeaders: jsonCT,
+			ResponseBody: `{"ConnectionStrings":{"Default":"Password=<your-password>;"}}`},
+		{Method: "GET", URL: "https://plain.example.test/application.properties", Status: 200, ResponseHeaders: map[string]string{"Content-Type": "text/plain"},
+			ResponseBody: "spring.datasource.password=${DB_PASSWORD}\n"},
+		// An ordinary JSON document without a credential key is not reported.
+		{Method: "GET", URL: "https://plain.example.test/config.json", Status: 200, ResponseHeaders: jsonCT,
+			ResponseBody: `{"theme":"dark","lang":"en"}`},
 		// HTTPS credentials must not be reported as cleartext.
 		{Method: "POST", URL: "https://plain.example.test/login", Status: 302,
 			RequestHeaders:  map[string]string{"Content-Type": "application/x-www-form-urlencoded", "Authorization": "Bearer https-token-value-123456"},

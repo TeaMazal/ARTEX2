@@ -272,6 +272,8 @@ WHERE ` + whereSQL + ` ORDER BY e.ts DESC, e.rowid DESC LIMIT ?`
 		detectCORSMisconfig(id, method, tmpl, rawURL, reqOrigin, respHeaders, emit)
 		detectWeakJWTs(id, method, tmpl, status, reqHeaders, respHeaders, emit)
 		detectCookieFlags(id, method, tmpl, isHTTPS, respHeaders, emit)
+		detectSecretLeaksInHeaders(id, method, tmpl, respHeaders, emit)
+		detectServerBanners(id, method, tmpl, respHeaders, emit)
 
 		// Inspect the first signalMaxBodyParse bytes of response bodies (never
 		// dropping bodies > 128 KiB outright; skip binary MIME types).
@@ -902,7 +904,7 @@ const (
 
 func upgradeRefusedRequestJWT(s *PassiveSignal) {
 	switch s.Context {
-	case "alg_none", "header_jku", "header_x5u", "suspicious_kid":
+	case "alg_none", "header_jku", "header_x5u", "suspicious_kid", "weak_hmac_secret":
 		s.Severity = "high"
 	case "missing_exp":
 		s.Severity = "medium"
@@ -971,6 +973,19 @@ func detectWeakJWTs(id, method, tmpl string, status int, reqHeaders, respHeaders
 			emit(PassiveSignal{
 				Kind: "weak_jwt", Severity: sev, Method: method, Template: tmpl,
 				Param: param, Context: "suspicious_kid",
+				Detail: detail, SampleID: id,
+			})
+		}
+		if secret := weakJWTHMACSecret(parts[0], parts[1], parts[2], alg); secret != "" {
+			sev := "high"
+			detail := source + " JWT HMAC signature verifies against common weak secret (alg=" + algDisplay + ")"
+			if isReq {
+				sev = "low"
+				detail = source + " JWT HMAC signature matches common weak secret (alg=" + algDisplay + ")" + unverifiedJWTSuffix
+			}
+			emit(PassiveSignal{
+				Kind: "weak_jwt", Severity: sev, Method: method, Template: tmpl,
+				Param: param, Context: "weak_hmac_secret",
 				Detail: detail, SampleID: id,
 			})
 		}
@@ -1045,7 +1060,7 @@ func detectCookieFlags(id, method, tmpl string, isHTTPS bool, respHeaders []HARH
 		if !ok || !isSessionCookieName(name) {
 			continue
 		}
-		var hasHTTPOnly, hasSecure, sameSiteNone bool
+		var hasHTTPOnly, hasSecure, hasSameSite, sameSiteNone bool
 		for _, attr := range parts[1:] {
 			a := strings.ToLower(strings.TrimSpace(attr))
 			switch {
@@ -1054,6 +1069,7 @@ func detectCookieFlags(id, method, tmpl string, isHTTPS bool, respHeaders []HARH
 			case a == "secure":
 				hasSecure = true
 			case strings.HasPrefix(a, "samesite="):
+				hasSameSite = true
 				if strings.TrimSpace(strings.TrimPrefix(a, "samesite=")) == "none" {
 					sameSiteNone = true
 				}
@@ -1065,6 +1081,9 @@ func detectCookieFlags(id, method, tmpl string, isHTTPS bool, respHeaders []HARH
 		}
 		if isHTTPS && !hasSecure {
 			missing = append(missing, "Secure")
+		}
+		if !hasSameSite {
+			missing = append(missing, "SameSite")
 		}
 		if sameSiteNone && !hasSecure {
 			missing = append(missing, "Secure(with SameSite=None)")
@@ -1384,9 +1403,12 @@ func (t *Traffic) signalsTool() actool.CoreTool {
 		Name: "traffic_signals",
 		Description: "Run deterministic passive vulnerability detectors over already-recorded HTTP traffic for a host. " +
 			"Surfaces deduplicated high-signal leads (reflected parameters and context, SQL/template/stack-trace error disclosures, " +
-			"served JS source maps, CORS with credentials misconfigurations, accepted/issued weak JWTs, missing session cookie flags, " +
-			"redacted secret leaks, exposed .env/.git/config, phpinfo, directory listings, Spring Boot actuator endpoints, " +
+			"served JS source maps, CORS with credentials misconfigurations, accepted/issued weak JWTs (including HMAC keys matching " +
+			"common weak secrets), missing session cookie flags, " +
+			"redacted secret leaks in bodies and response headers, exposed .env/.git/config/appsettings/application config/docker-compose/" +
+			".sql dumps, phpinfo, directory listings, Go pprof, Spring Boot actuator endpoints, " +
 			"OpenAPI/Swagger specs, GraphQL introspection, sensitive URL query/userinfo credentials, plaintext HTTP credentials, " +
+			"server/framework version banners and missing cookie SameSite attributes, " +
 			"and access gaps: routes refused to one identity that other recorded identities never requested, " +
 			"object routes answered to a single identity) with sample exchange IDs for direct inspection via traffic_get. " +
 			"Read-only: sends no network requests and never exposes cookie, JWT, or secret values.",

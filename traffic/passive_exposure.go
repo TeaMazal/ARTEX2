@@ -284,6 +284,75 @@ func isAPISpecPath(tmpl string) bool {
 	return false
 }
 
+func looksPlaceholderSecret(v string) bool {
+	v = strings.TrimSpace(v)
+	if len(v) < 4 {
+		return true
+	}
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "${") || strings.HasPrefix(lower, "{{") ||
+		strings.HasPrefix(lower, "<") || strings.HasPrefix(lower, "%(") ||
+		strings.HasPrefix(lower, "$(") || strings.HasPrefix(lower, "env.") {
+		return true
+	}
+	switch lower {
+	case "changeme", "change-me", "change_me", "password", "passwd", "secret",
+		"your_password", "your-password", "yourpassword", "example", "sample",
+		"none", "null", "true", "false", "undefined", "********", "***",
+		"your_secret", "your-secret", "your_api_key", "replace-me", "replace_me":
+		return true
+	}
+	for _, p := range []string{"xxx", "your-", "your_", "placeholder", "password123"} {
+		if strings.Contains(lower, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// inlineSecretValue scans text for a key such as "Password" followed by an
+// assignment (= or :) and returns the first value that does not look like a
+// placeholder. Used for config files where the secret sits inside a longer
+// line (connection strings, JSON objects, properties files).
+func inlineSecretValue(text string, keys []string) (string, bool) {
+	lower := strings.ToLower(text)
+	for _, key := range keys {
+		from := 0
+		for {
+			i := strings.Index(lower[from:], key)
+			if i < 0 {
+				break
+			}
+			after := from + i + len(key)
+			// Require a non-alphanumeric boundary before the key so that
+			// "my_password" still matches but a substring inside a word does not.
+			if i > 0 {
+				prev := lower[from+i-1]
+				if (prev >= 'a' && prev <= 'z') || (prev >= '0' && prev <= '9') || prev == '_' {
+					from = after
+					continue
+				}
+			}
+			rest := lower[after:]
+			// Key may be quoted in JSON.
+			rest = strings.TrimLeft(rest, " \t\"'")
+			if len(rest) == 0 || (rest[0] != '=' && rest[0] != ':') {
+				from = after
+				continue
+			}
+			val := strings.TrimLeft(rest[1:], " \t\"'")
+			if end := strings.IndexAny(val, "\r\n,;&\"' \t"); end >= 0 {
+				val = val[:end]
+			}
+			if !looksPlaceholderSecret(val) {
+				return val, true
+			}
+			from = after
+		}
+	}
+	return "", false
+}
+
 // detectExposedAssets reports well-known configuration files, framework
 // diagnostics, directory listings, API specifications and GraphQL
 // introspection responses served successfully. It looks at the already-captured
@@ -345,6 +414,78 @@ func detectExposedAssets(id, method, tmpl string, status int, respText string, e
 			Detail: "Apache mod_status server-status page served", SampleID: id,
 		})
 	}
+	if strings.Contains(lowerTmpl, "/debug/pprof") && strings.Contains(lowerBody, "types of profiles available") {
+		emit(PassiveSignal{
+			Kind: "exposed_file", Severity: "medium", Method: method, Template: tmpl,
+			Param: "pprof", Context: "go_pprof",
+			Detail: "Go net/http pprof index served", SampleID: id,
+		})
+	}
+
+	// Application configuration files that often carry credentials inline.
+	if strings.HasSuffix(lowerTmpl, "/appsettings.json") || (strings.HasSuffix(lowerTmpl, ".json") && strings.Contains(lowerTmpl, "appsettings.")) {
+		if strings.Contains(lowerBody, `"connectionstrings"`) || strings.Contains(lowerBody, `"password"`) {
+			if _, ok := inlineSecretValue(respText, []string{"password", "pwd"}); ok {
+				emit(PassiveSignal{
+					Kind: "exposed_file", Severity: "high", Method: method, Template: tmpl,
+					Param: "appsettings.json", Context: "appsettings",
+					Detail: "served appsettings.json with a non-placeholder password", SampleID: id,
+				})
+			}
+		}
+	}
+	if strings.HasSuffix(lowerTmpl, "/application.properties") ||
+		strings.HasSuffix(lowerTmpl, "/application.yml") || strings.HasSuffix(lowerTmpl, "/application.yaml") {
+		if _, ok := inlineSecretValue(respText, []string{"password", "secret"}); ok {
+			emit(PassiveSignal{
+				Kind: "exposed_file", Severity: "high", Method: method, Template: tmpl,
+				Param: "application config", Context: "application_config",
+				Detail: "served Spring application config with a non-placeholder secret", SampleID: id,
+			})
+		}
+	}
+	if strings.HasSuffix(lowerTmpl, "/web.config") && strings.Contains(lowerBody, "<connectionstrings") {
+		if _, ok := inlineSecretValue(respText, []string{"password", "pwd"}); ok {
+			emit(PassiveSignal{
+				Kind: "exposed_file", Severity: "high", Method: method, Template: tmpl,
+				Param: "web.config", Context: "web_config",
+				Detail: "served web.config with a connection string password", SampleID: id,
+			})
+		}
+	}
+	if (strings.HasSuffix(lowerTmpl, "/docker-compose.yml") || strings.HasSuffix(lowerTmpl, "/docker-compose.yaml")) &&
+		(strings.Contains(lowerBody, "services:") || strings.Contains(lowerBody, "environment:")) {
+		if _, ok := inlineSecretValue(respText, []string{"postgres_password", "mysql_password", "password", "secret"}); ok {
+			emit(PassiveSignal{
+				Kind: "exposed_file", Severity: "medium", Method: method, Template: tmpl,
+				Param: "docker-compose", Context: "docker_compose",
+				Detail: "served docker-compose file with a non-placeholder secret", SampleID: id,
+			})
+		}
+	}
+	if strings.HasSuffix(lowerTmpl, "/wp-config.php") && strings.Contains(lowerBody, "db_password") &&
+		strings.Contains(lowerBody, "define(") && strings.Contains(lowerBody, "<?php") {
+		emit(PassiveSignal{
+			Kind: "exposed_file", Severity: "high", Method: method, Template: tmpl,
+			Param: "wp-config.php", Context: "wp_config_source",
+			Detail: "WordPress wp-config.php PHP source served", SampleID: id,
+		})
+	}
+	if strings.HasSuffix(lowerTmpl, ".sql") && strings.Contains(lowerBody, "create table") &&
+		strings.Contains(lowerBody, "insert into") {
+		emit(PassiveSignal{
+			Kind: "exposed_file", Severity: "medium", Method: method, Template: tmpl,
+			Param: "sql_dump", Context: "sql_dump",
+			Detail: "SQL dump served with CREATE TABLE and INSERT data", SampleID: id,
+		})
+	}
+	if strings.HasSuffix(lowerTmpl, "/.ds_store") && strings.Contains(respText, "Bud1") {
+		emit(PassiveSignal{
+			Kind: "exposed_file", Severity: "low", Method: method, Template: tmpl,
+			Param: ".DS_Store", Context: "ds_store",
+			Detail: "macOS .DS_Store file served", SampleID: id,
+		})
+	}
 
 	if ep, ok := actuatorEndpoint(tmpl); ok {
 		switch ep {
@@ -396,6 +537,22 @@ func detectExposedAssets(id, method, tmpl string, status int, respText string, e
 					Detail: "Spring Boot actuator index served", SampleID: id,
 				})
 			}
+		case "httpexchanges", "httptrace":
+			if strings.Contains(respText, `"exchanges"`) || strings.Contains(respText, `"traces"`) {
+				emit(PassiveSignal{
+					Kind: "exposed_file", Severity: "medium", Method: method, Template: tmpl,
+					Param: "actuator/" + ep, Context: "spring_actuator_httpexchanges",
+					Detail: "Spring Boot actuator " + ep + " exposes recorded HTTP request/response history", SampleID: id,
+				})
+			}
+		case "threaddump":
+			if strings.Contains(respText, `"threadName"`) {
+				emit(PassiveSignal{
+					Kind: "exposed_file", Severity: "low", Method: method, Template: tmpl,
+					Param: "actuator/threaddump", Context: "spring_actuator_threaddump",
+					Detail: "Spring Boot actuator threaddump served", SampleID: id,
+				})
+			}
 		}
 	}
 
@@ -423,5 +580,62 @@ func detectExposedAssets(id, method, tmpl string, status int, respText string, e
 			Param: "swagger-ui", Context: "api_docs_ui",
 			Detail: "Swagger UI page served", SampleID: id,
 		})
+	}
+}
+
+// detectServerBanners reports framework and server version disclosure in
+// response headers. The value is only shown when it looks like a versioned
+// product token; arbitrary header text is not copied.
+func detectServerBanners(id, method, tmpl string, headers []HARHeader, emit func(PassiveSignal)) {
+	for _, h := range headers {
+		name := strings.ToLower(strings.TrimSpace(h.Name))
+		var ctx, label string
+		switch name {
+		case "server":
+			ctx, label = "server_header", "Server"
+		case "x-powered-by":
+			ctx, label = "x_powered_by", "X-Powered-By"
+		case "x-aspnet-version", "x-aspnetmvc-version":
+			ctx, label = "aspnet_version", "ASP.NET version"
+		case "x-generator":
+			ctx, label = "x_generator", "X-Generator"
+		default:
+			continue
+		}
+		val := strings.TrimSpace(redactSignalText(cleanSignalDetail(h.Value)))
+		if val == "" || len(val) > 80 {
+			val = truncateUTF8([]byte(val), 80)
+		}
+		if val == "" {
+			continue
+		}
+		emit(PassiveSignal{
+			Kind: "server_banner", Severity: "low", Method: method, Template: tmpl,
+			Param: label, Context: ctx,
+			Detail: label + " header discloses: " + val, SampleID: id,
+		})
+	}
+}
+
+// detectSecretLeaksInHeaders scans response header values for the same secret
+// patterns used for response bodies. Header names and values are never copied
+// verbatim beyond the fixed pattern name and a redacted match.
+func detectSecretLeaksInHeaders(id, method, tmpl string, headers []HARHeader, emit func(PassiveSignal)) {
+	for _, h := range headers {
+		if strings.TrimSpace(h.Value) == "" {
+			continue
+		}
+		for _, pat := range passiveSecretPatterns {
+			if !hasAnyNeedle(h.Value, pat.needles, false) {
+				continue
+			}
+			if m := pat.re.FindString(h.Value); m != "" {
+				emit(PassiveSignal{
+					Kind: "secret_leak", Severity: pat.severity, Method: method, Template: tmpl,
+					Param: pat.name, Context: "response_header",
+					Detail: "response header " + h.Name + " contains " + pat.name + " (" + redactSecretMatch(m) + ")", SampleID: id,
+				})
+			}
+		}
 	}
 }
