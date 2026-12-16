@@ -182,10 +182,18 @@ func pcClassifyIDValue(raw string, fromIDKey bool) (string, string, bool) {
 // auth headers ("anon" when no auth headers exist, or "actor:<8-hex>").
 // Raw cookie/JWT/API-key values are never stored or returned.
 //
-// An actor is one distinct set of Authorization, X-Api-Key and Cookie values,
-// not an account: a session whose token was refreshed, or whose Cookie header
-// gained or lost any cookie, shows up as a new actor. Two actors can be the
-// same user.
+// The fingerprint is canonical rather than literal:
+//   - an Authorization token is keyed the same way access gaps key it: the
+//     JWT subject for a JWT (so a refreshed token stays one actor), the
+//     realm+user for Digest, otherwise the raw credential;
+//   - an X-Api-Key is keyed by the same token key;
+//   - only session-like cookies (and JWT cookies) are kept, sorted by name, so
+//     analytics or consent cookies or a changed cookie order do not split an
+//     actor, and a session cookie whose value rotates still reads as the same
+//     name=value set only when its value did not change.
+//
+// An actor is still not an account: two actors can be the same user, and a
+// session cookie renewed with a new value shows up as a new actor.
 func pcActorFingerprint(reqHead string) string {
 	_, headers := parseStoredRequestHead(reqHead)
 	var parts []string
@@ -196,8 +204,36 @@ func pcActorFingerprint(reqHead string) string {
 			continue
 		}
 		switch name {
-		case "authorization", "x-api-key", "cookie":
-			parts = append(parts, name+"="+val)
+		case "authorization":
+			tok := extractAuthToken(val)
+			if tok == "" {
+				tok = val
+			}
+			parts = append(parts, "auth="+singleTokenKey(tok))
+		case "x-api-key":
+			if f := strings.Fields(val); len(f) > 0 {
+				parts = append(parts, "apikey="+singleTokenKey(f[len(f)-1]))
+			}
+		case "cookie":
+			var cookies []string
+			for _, pair := range strings.Split(val, ";") {
+				ck, cv, ok := strings.Cut(strings.TrimSpace(pair), "=")
+				ck, cv = strings.TrimSpace(ck), strings.TrimSpace(cv)
+				if !ok || cv == "" {
+					continue
+				}
+				if jwtSubject(cv) != "" {
+					// A JWT cookie is keyed by its subject, so a renewed
+					// token cookie stays one actor.
+					cookies = append(cookies, "jwt="+singleTokenKey(cv))
+				} else if isSessionCookieName(ck) {
+					cookies = append(cookies, ck+"="+cv)
+				}
+			}
+			slices.Sort(cookies)
+			if len(cookies) > 0 {
+				parts = append(parts, "cookie="+strings.Join(cookies, ";"))
+			}
 		}
 	}
 	if len(parts) == 0 {

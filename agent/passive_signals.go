@@ -21,6 +21,7 @@ type PassiveSignalSummary struct {
 	Detail   string
 	Count    int
 	SampleID string
+	NextStep string
 }
 
 // SetPassiveSignals wires the source of deterministic passive traffic signals
@@ -229,6 +230,9 @@ func renderPassiveSignals(signals []PassiveSignalSummary, env dataEnvelope) stri
 		}
 		if sample != "" {
 			parts = append(parts, "exchange="+sample)
+		}
+		if next := cleanPassiveLine(s.NextStep, 220); next != "" {
+			parts = append(parts, "next="+next)
 		}
 		lines = append(lines, redactPassiveText("- "+strings.Join(parts, " | ")))
 	}

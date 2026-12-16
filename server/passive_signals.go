@@ -82,6 +82,7 @@ func (s *Server) taskPassiveTrafficSignals(taskID int64) []agent.PassiveSignalSu
 				Detail:   sig.Detail,
 				Count:    sig.Count,
 				SampleID: sig.SampleID,
+				NextStep: sig.NextStep,
 			}
 			if prev, exists := byKey[item.Key]; exists {
 				if prev.Severity == "high" && item.Severity != "high" {

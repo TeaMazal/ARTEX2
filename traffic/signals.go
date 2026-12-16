@@ -47,6 +47,9 @@ type PassiveSignal struct {
 	Detail   string `json:"detail"`
 	Count    int    `json:"count"`
 	SampleID string `json:"sample_id"`
+	// NextStep is the deterministic verification hint for this lead, produced
+	// by traffic_verify_plan. Empty until Signals fills it after sorting.
+	NextStep string `json:"next_step,omitempty"`
 }
 
 // SignalReport is the bounded read-only passive analysis summary returned by Signals.
@@ -324,6 +327,11 @@ WHERE ` + whereSQL + ` ORDER BY e.ts DESC, e.rowid DESC LIMIT ?`
 	if !timedOut {
 		// "Never requested" cannot be read from a scan the deadline cut short.
 		signals = append(signals, access.gaps()...)
+	}
+	for i := range signals {
+		if signals[i].NextStep == "" {
+			signals[i].NextStep = verifyInstruction(signals[i])
+		}
 	}
 	sort.Slice(signals, func(i, j int) bool {
 		ri, rj := severityRank(signals[i].Severity), severityRank(signals[j].Severity)
@@ -1411,6 +1419,7 @@ func (t *Traffic) signalsTool() actool.CoreTool {
 			"server/framework version banners and missing cookie SameSite attributes, " +
 			"and access gaps: routes refused to one identity that other recorded identities never requested, " +
 			"object routes answered to a single identity) with sample exchange IDs for direct inspection via traffic_get. " +
+			"Each signal includes a deterministic next_step verification hint; traffic_verify_plan lists the same hints with evidence references. " +
 			"Read-only: sends no network requests and never exposes cookie, JWT, or secret values.",
 		Schema: map[string]any{
 			"type": "object",
